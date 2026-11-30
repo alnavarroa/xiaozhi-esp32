@@ -143,6 +143,10 @@ public:
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+    // Queue already-decoded PCM (mono, at the codec output sample rate) for playback.
+    // Waits up to timeout_ms for room; pcm is only moved from when this returns true.
+    // Intended for local media sources (e.g. a board-level radio player).
+    bool PushPcmToPlaybackQueue(std::vector<int16_t>&& pcm, int timeout_ms);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);

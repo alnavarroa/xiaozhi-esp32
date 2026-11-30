@@ -12,6 +12,7 @@
 #include "assets/lang_config.h"
 #include "display/lvgl_display/lvgl_theme.h"
 #include "ultron_weather.h"
+#include "ultron_radio.h"
 
 #include <cstring>
 
@@ -238,6 +239,38 @@ private:
                     display_->ShowWeather(*info, seconds);
                 }
                 return ultron::WeatherSummary(*info);
+            });
+
+        mcp.AddTool("self.radio.play",
+            "Play an internet radio station on Ultron's speaker. Use it when the user asks for the radio "
+            "or a specific station (e.g. Cooperativa, Bio Bio, ADN, Futuro, Rock & Pop, Pudahuel, "
+            "Concierto, Oasis, Infinita). Pass just the station name, without words like 'radio'. "
+            "After calling it, confirm in a few words; the conversation will close and the music "
+            "starts. Saying the wake word pauses the radio; it resumes when the conversation ends.",
+            PropertyList({Property("station", kPropertyTypeString)}),
+            [](const PropertyList& properties) -> ToolResult {
+                auto station = properties["station"].value<std::string>();
+                auto result = ultron::RadioPlayer::GetInstance().Play(station);
+                if (!result) {
+                    return std::unexpected(result.error());
+                }
+                return "Sintonizando " + *result;
+            });
+
+        mcp.AddTool("self.radio.stop",
+            "Turn the radio off for good (it will not resume after the conversation).",
+            PropertyList(),
+            [](const PropertyList& properties) -> ToolResult {
+                ultron::RadioPlayer::GetInstance().Stop();
+                return true;
+            });
+
+        mcp.AddTool("self.radio.status",
+            "Tell which radio station is on, if any.",
+            PropertyList(),
+            [](const PropertyList& properties) -> ToolResult {
+                auto name = ultron::RadioPlayer::GetInstance().CurrentStation();
+                return name.empty() ? std::string("La radio esta apagada") : "Sonando: " + name;
             });
     }
 
