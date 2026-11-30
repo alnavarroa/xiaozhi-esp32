@@ -107,12 +107,26 @@ std::expected<Place, std::string> Geocode(const std::string& city) {
     return place;
 }
 
-double NumberAt(cJSON* obj, const char* key, double fallback = 0) {
+double NumberAt(cJSON* obj, const char* key, double fallback = 0, int index = 0) {
     cJSON* item = obj ? cJSON_GetObjectItem(obj, key) : nullptr;
     if (cJSON_IsArray(item)) {
-        item = cJSON_GetArrayItem(item, 0);
+        item = cJSON_GetArrayItem(item, index);
     }
     return cJSON_IsNumber(item) ? item->valuedouble : fallback;
+}
+
+// "YYYY-MM-DD" -> "Sábado 5"
+std::string DayLabel(const char* date) {
+    static const char* kNames[] = {"Domingo", "Lunes", "Martes", "Mi\xC3\xA9rcoles", "Jueves", "Viernes",
+                                   "S\xC3\xA1" "bado"};
+    int y = 0, m = 0, d = 0;
+    if (date == nullptr || sscanf(date, "%d-%d-%d", &y, &m, &d) != 3 || m < 1 || m > 12) {
+        return "";
+    }
+    static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    int yy = m < 3 ? y - 1 : y;
+    int dow = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7;
+    return std::string(kNames[dow]) + " " + std::to_string(d);
 }
 
 }  // namespace
@@ -151,7 +165,10 @@ const char* DescribeWeatherCode(int code) {
     }
 }
 
-std::expected<WeatherInfo, std::string> FetchWeather(const std::string& city) {
+std::expected<WeatherInfo, std::string> FetchWeather(const std::string& city, int days_ahead) {
+    if (days_ahead < 0 || days_ahead > 6) {
+        return std::unexpected("days_ahead must be between 0 and 6");
+    }
     auto place = Geocode(city);
     if (!place) {
         return std::unexpected(place.error());
@@ -160,7 +177,8 @@ std::expected<WeatherInfo, std::string> FetchWeather(const std::string& city) {
     snprintf(url, sizeof(url),
              "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
              "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,is_day"
-             "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
+             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+             "&timezone=auto&forecast_days=7",
              place->lat, place->lon);
     auto body = HttpGet(url);
     if (!body) {
@@ -181,12 +199,38 @@ std::expected<WeatherInfo, std::string> FetchWeather(const std::string& city) {
     info.is_day = NumberAt(current, "is_day", 1) != 0;
     info.temp_max = NumberAt(daily, "temperature_2m_max", info.temperature);
     info.temp_min = NumberAt(daily, "temperature_2m_min", info.temperature);
+    info.days_ahead = days_ahead;
+    if (days_ahead > 0) {
+        if (!cJSON_IsObject(daily)) {
+            return std::unexpected("Invalid forecast response");
+        }
+        info.code = static_cast<int>(NumberAt(daily, "weather_code", info.code, days_ahead));
+        info.temp_max = NumberAt(daily, "temperature_2m_max", info.temp_max, days_ahead);
+        info.temp_min = NumberAt(daily, "temperature_2m_min", info.temp_min, days_ahead);
+        info.rain_probability = static_cast<int>(NumberAt(daily, "precipitation_probability_max", -1, days_ahead));
+        info.is_day = true;
+        if (days_ahead == 1) {
+            info.day_label = "Ma\xC3\xB1" "ana";
+        } else {
+            cJSON* times = cJSON_GetObjectItem(daily, "time");
+            cJSON* date = cJSON_IsArray(times) ? cJSON_GetArrayItem(times, days_ahead) : nullptr;
+            info.day_label = DayLabel(cJSON_IsString(date) ? date->valuestring : nullptr);
+        }
+    }
     ESP_LOGI(TAG, "%s: %.1fC code=%d", info.city.c_str(), info.temperature, info.code);
     return info;
 }
 
 std::string WeatherSummary(const WeatherInfo& info) {
     char buf[256];
+    if (info.days_ahead > 0) {
+        snprintf(buf, sizeof(buf),
+                 "Pronostico para %s en %s: %s, maxima %.0f, minima %.0f, probabilidad de lluvia %d%%. "
+                 "El pronostico ya se muestra en la pantalla.",
+                 info.day_label.c_str(), info.city.c_str(), DescribeWeatherCode(info.code), info.temp_max,
+                 info.temp_min, info.rain_probability < 0 ? 0 : info.rain_probability);
+        return buf;
+    }
     snprintf(buf, sizeof(buf),
              "%s: %.0f grados, %s. Maxima %.0f, minima %.0f. Humedad %d%%, viento %.0f km/h. "
              "El clima ya se muestra en la pantalla.",
@@ -327,26 +371,35 @@ void WeatherPanel::Show(const WeatherInfo& info, const lv_font_t* text_font, lv_
     lv_label_set_text(city, info.city.c_str());
     lv_obj_align(city, LV_ALIGN_TOP_MID, 0, 14);
 
-    // Thin accent line under the city
-    lv_obj_t* line = Blob(panel_, 0, 0, width - 80, 2, accent, 1);
-    lv_obj_align(line, LV_ALIGN_TOP_MID, 0, 42);
+    if (info.days_ahead > 0) {
+        // Forecast: which day it is, under the city
+        lv_obj_t* day = lv_label_create(panel_);
+        lv_obj_set_style_text_font(day, text_font, 0);
+        lv_obj_set_style_text_color(day, lv_color_white(), 0);
+        lv_label_set_text(day, info.day_label.c_str());
+        lv_obj_align(day, LV_ALIGN_TOP_MID, 0, 40);
+    } else {
+        // Thin accent line under the city
+        lv_obj_t* line = Blob(panel_, 0, 0, width - 80, 2, accent, 1);
+        lv_obj_align(line, LV_ALIGN_TOP_MID, 0, 42);
+    }
 
     // Icon (100x100 box) on the left
     lv_obj_t* box = lv_obj_create(panel_);
     lv_obj_remove_style_all(box);
     lv_obj_set_size(box, 100, 100);
-    lv_obj_set_pos(box, 10, 52);
+    lv_obj_set_pos(box, 10, info.days_ahead > 0 ? 60 : 52);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     DrawIcon(box, info.code, info.is_day);
 
     // Big temperature on the right
     char buf[48];
-    snprintf(buf, sizeof(buf), "%.0f\xC2\xB0", info.temperature);
+    snprintf(buf, sizeof(buf), "%.0f\xC2\xB0", info.days_ahead > 0 ? info.temp_max : info.temperature);
     lv_obj_t* temp = lv_label_create(panel_);
     lv_obj_set_style_text_font(temp, big_font, 0);
     lv_obj_set_style_text_color(temp, lv_color_white(), 0);
     lv_label_set_text(temp, buf);
-    lv_obj_align(temp, LV_ALIGN_TOP_RIGHT, -16, 76);
+    lv_obj_align(temp, LV_ALIGN_TOP_RIGHT, -16, info.days_ahead > 0 ? 82 : 76);
 
     // Condition
     lv_obj_t* cond = lv_label_create(panel_);
@@ -372,7 +425,11 @@ void WeatherPanel::Show(const WeatherInfo& info, const lv_font_t* text_font, lv_
     lv_obj_align(range, LV_ALIGN_TOP_MID, 0, 186);
 
     // Humidity / wind
-    snprintf(buf, sizeof(buf), "%d%%  |  %.0f km/h", info.humidity, info.wind_kmh);
+    if (info.days_ahead > 0) {
+        snprintf(buf, sizeof(buf), "Lluvia %d%%", info.rain_probability < 0 ? 0 : info.rain_probability);
+    } else {
+        snprintf(buf, sizeof(buf), "%d%%  |  %.0f km/h", info.humidity, info.wind_kmh);
+    }
     lv_obj_t* extra = lv_label_create(panel_);
     lv_obj_set_style_text_font(extra, mid_font, 0);
     lv_obj_set_style_text_color(extra, lv_color_hex(0x9A9A9A), 0);

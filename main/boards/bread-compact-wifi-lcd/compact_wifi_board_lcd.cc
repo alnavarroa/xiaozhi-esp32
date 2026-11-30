@@ -218,15 +218,19 @@ private:
             });
 
         mcp.AddTool("self.weather.show",
-            "Get the current weather and today's max/min for a city and show it on Ultron's screen. "
-            "Use it whenever the user asks about the weather, temperature or if it will rain. "
+            "Get the weather for ONE day and show it on Ultron's screen. Use it whenever the user asks "
+            "about the weather, temperature or rain, for now or for a future day. days_ahead: 0 = now/today, "
+            "1 = tomorrow, 2 = day after tomorrow, ... up to 6 (compute it from today's date for weekday names). "
+            "Show only the day the user asked about; if they ask about several days, call it once per day. "
             "If no city is mentioned, use Melipilla. Read the returned summary aloud, briefly, in Spanish.",
             PropertyList({Property("city", kPropertyTypeString, std::string("Melipilla")),
+                          Property("days_ahead", kPropertyTypeInteger, 0, 0, 6),
                           Property("seconds", kPropertyTypeInteger, 20, 5, 120)}),
             [this](const PropertyList& properties) -> ToolResult {
                 auto city = properties["city"].value<std::string>();
                 int seconds = properties["seconds"].value<int>();
-                auto info = ultron::FetchWeather(city);
+                int days_ahead = properties["days_ahead"].value<int>();
+                auto info = ultron::FetchWeather(city, days_ahead);
                 if (!info) {
                     return std::unexpected(info.error());
                 }

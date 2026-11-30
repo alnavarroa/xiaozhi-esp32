@@ -18,10 +18,14 @@ struct WeatherInfo {
     float wind_kmh = 0;
     int code = 0;
     bool is_day = true;
+    int days_ahead = 0;       // 0 = now, 1 = tomorrow, ... up to 6
+    int rain_probability = -1; // max precipitation probability of the day (forecast only)
+    std::string day_label;     // "Mañana", "Sábado 5", ... (forecast only)
 };
 
 // Blocking network call (geocoding + forecast). Do not call with the display locked.
-std::expected<WeatherInfo, std::string> FetchWeather(const std::string& city);
+// days_ahead = 0 returns current conditions; 1..6 returns that day's forecast.
+std::expected<WeatherInfo, std::string> FetchWeather(const std::string& city, int days_ahead = 0);
 
 // Spanish description of a WMO weather code.
 const char* DescribeWeatherCode(int code);
