@@ -11,7 +11,9 @@
         {
             "name": "ultron",
             "sdkconfig_append": [
-                "CONFIG_LCD_ST7789_240X240_7PIN=y"
+                "CONFIG_LCD_ST7789_240X240_7PIN=y",
+                "CONFIG_LV_FONT_MONTSERRAT_20=y",
+                "CONFIG_LV_FONT_MONTSERRAT_48=y"
             ]
         }
     ]

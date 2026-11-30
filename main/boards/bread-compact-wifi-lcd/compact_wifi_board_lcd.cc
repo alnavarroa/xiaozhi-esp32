@@ -10,6 +10,8 @@
 #include "led/single_led.h"
 #include "settings.h"
 #include "assets/lang_config.h"
+#include "display/lvgl_display/lvgl_theme.h"
+#include "ultron_weather.h"
 
 #include <cstring>
 
@@ -82,8 +84,16 @@ public:
         return ok;
     }
 
+    // Full-screen weather panel over the eyes; disappears after `seconds`.
+    void ShowWeather(const ultron::WeatherInfo& info, int seconds) {
+        DisplayLockGuard lock(this);
+        auto theme = static_cast<LvglTheme*>(current_theme_);
+        weather_panel_.Show(info, theme->text_font()->font(), theme->text_color(), seconds);
+    }
+
 private:
     bool speaking_ = false;
+    ultron::WeatherPanel weather_panel_;
 
     void ApplyAnimationState() {
         DisplayLockGuard lock(this);
@@ -102,7 +112,7 @@ class CompactWifiBoardLCD : public WifiBoard {
 private:
  
     Button boot_button_;
-    LcdDisplay* display_;
+    UltronDisplay* display_;
 
     void InitializeSpi() {
         spi_bus_config_t buscfg = {};
@@ -205,6 +215,25 @@ private:
                     return std::unexpected("unknown expression: " + expression);
                 }
                 return true;
+            });
+
+        mcp.AddTool("self.weather.show",
+            "Get the current weather and today's max/min for a city and show it on Ultron's screen. "
+            "Use it whenever the user asks about the weather, temperature or if it will rain. "
+            "If no city is mentioned, use Melipilla. Read the returned summary aloud, briefly, in Spanish.",
+            PropertyList({Property("city", kPropertyTypeString, std::string("Melipilla")),
+                          Property("seconds", kPropertyTypeInteger, 20, 5, 120)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                auto city = properties["city"].value<std::string>();
+                int seconds = properties["seconds"].value<int>();
+                auto info = ultron::FetchWeather(city);
+                if (!info) {
+                    return std::unexpected(info.error());
+                }
+                if (display_ != nullptr) {
+                    display_->ShowWeather(*info, seconds);
+                }
+                return ultron::WeatherSummary(*info);
             });
     }
 
