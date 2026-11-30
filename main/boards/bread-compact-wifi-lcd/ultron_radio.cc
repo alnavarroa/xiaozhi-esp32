@@ -27,11 +27,12 @@ namespace ultron {
 namespace {
 
 constexpr size_t kStreamBufferSize = 128 * 1024;   // compressed audio buffer (PSRAM)
-constexpr size_t kPrebufferBytes = 32 * 1024;      // ~2 s at 128 kbps before starting
+constexpr size_t kPrebufferBytes = 48 * 1024;      // ~3 s at 128 kbps before starting
 constexpr size_t kRebufferBytes = 16 * 1024;       // after an underrun
 constexpr size_t kReadChunk = 4096;
 constexpr size_t kMaxSearchResponse = 64 * 1024;
-constexpr int kTaskStackSize = 8192;
+constexpr int kReaderStackSize = 16 * 1024;  // HTTPS/TLS handshakes need a deep stack
+constexpr int kDecoderStackSize = 12 * 1024;
 
 const char* kSearchHosts[] = {"de1.api.radio-browser.info", "fi1.api.radio-browser.info"};
 
@@ -65,15 +66,16 @@ void RestoreRobotVoice() {
     AudioCodec::SetRobotVoice(settings.GetBool("robot_voice", false));
 }
 
-TaskHandle_t StartPsramTask(TaskFunction_t fn, const char* name, void* arg, UBaseType_t priority) {
-    auto* stack = static_cast<StackType_t*>(heap_caps_malloc(kTaskStackSize, MALLOC_CAP_SPIRAM));
+TaskHandle_t StartPsramTask(TaskFunction_t fn, const char* name, void* arg, UBaseType_t priority,
+                           int stack_size, BaseType_t core) {
+    auto* stack = static_cast<StackType_t*>(heap_caps_malloc(stack_size, MALLOC_CAP_SPIRAM));
     auto* tcb = static_cast<StaticTask_t*>(heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
     if (stack == nullptr || tcb == nullptr) {
         heap_caps_free(stack);
         heap_caps_free(tcb);
         return nullptr;
     }
-    return xTaskCreateStatic(fn, name, kTaskStackSize, arg, priority, stack, tcb);
+    return xTaskCreateStaticPinnedToCore(fn, name, stack_size, arg, priority, stack, tcb, core);
 }
 
 }  // namespace
@@ -223,13 +225,27 @@ std::shared_ptr<RadioPlayer::Session> RadioPlayer::CurrentSession() {
 void RadioPlayer::StartTasks() {
     esp_audio_dec_register_default();
     esp_audio_simple_dec_register_default();
+    // Core 0 runs the wake word / AFE; keep the music on core 1.
     auto reader = StartPsramTask([](void* arg) { static_cast<RadioPlayer*>(arg)->ReaderTask(); }, "radio_net",
-                                 this, 3);
+                                 this, 4, kReaderStackSize, 1);
     auto decoder = StartPsramTask([](void* arg) { static_cast<RadioPlayer*>(arg)->DecoderTask(); },
-                                  "radio_dec", this, 3);
+                                  "radio_dec", this, 4, kDecoderStackSize, 1);
     tasks_started_ = reader != nullptr && decoder != nullptr;
     if (!tasks_started_) {
         ESP_LOGE(TAG, "Failed to start radio tasks");
+    }
+}
+
+void RadioPlayer::WaitStopped(int timeout_ms) {
+    TickType_t start = xTaskGetTickCount();
+    while ((streaming_ || playing_) && xTaskGetTickCount() - start < pdMS_TO_TICKS(timeout_ms)) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+void RadioPlayer::SetPlaying(bool playing) {
+    if (playing_.exchange(playing) != playing && playing_callback_) {
+        playing_callback_(playing);
     }
 }
 
@@ -284,7 +300,9 @@ void RadioPlayer::ReaderTask() {
             station = station_;
         }
         TickType_t started = xTaskGetTickCount();
+        streaming_ = true;
         bool ok = StreamOnce(station, generation);
+        streaming_ = false;
         if (!ok) {
             // A stream that played for a while and dropped is not a hard failure.
             failures = (xTaskGetTickCount() - started > pdMS_TO_TICKS(30000)) ? 1 : failures + 1;
@@ -370,7 +388,7 @@ bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation) {
 void RadioPlayer::DecoderTask() {
     auto& audio_service = Application::GetInstance().GetAudioService();
     const int out_rate = Board::GetInstance().GetAudioCodec()->output_sample_rate();
-    const size_t push_samples = out_rate / 10;  // 100 ms per playback task
+    const size_t push_samples = out_rate / 5;  // 200 ms per playback task (queue holds 2)
 
     std::vector<uint8_t> in(kReadChunk);
     uint32_t out_capacity = 16 * 1024;
@@ -418,6 +436,7 @@ void RadioPlayer::DecoderTask() {
         }
 
         AudioCodec::SetRobotVoice(false);  // keep the music clean
+        SetPlaying(true);
         esp_ae_rate_cvt_handle_t resampler = nullptr;
         uint32_t src_rate = 0;
         std::vector<int16_t> mono;
@@ -533,6 +552,7 @@ void RadioPlayer::DecoderTask() {
         if (resampler != nullptr) {
             esp_ae_rate_cvt_close(resampler);
         }
+        SetPlaying(false);
         RestoreRobotVoice();
         session.reset();
     }

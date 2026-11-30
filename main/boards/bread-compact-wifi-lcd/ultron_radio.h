@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +29,14 @@ public:
     bool IsOn() const { return want_play_.load(); }
     std::string CurrentStation();
 
+    // True while music is actually coming out of the speaker.
+    bool IsPlaying() const { return playing_.load(); }
+    // Called (from the decoder task) when playback starts or stops.
+    void SetPlayingCallback(std::function<void(bool)> callback) { playing_callback_ = std::move(callback); }
+    // Block until the stream is closed (it stops by itself when the device leaves idle).
+    // Frees the network/TLS memory before the conversation channel opens.
+    void WaitStopped(int timeout_ms);
+
     struct Session;
 
 private:
@@ -45,6 +54,9 @@ private:
     std::atomic<bool> want_play_{false};
     std::atomic<uint32_t> station_generation_{0};
     std::atomic<bool> close_chat_pending_{false};
+    std::atomic<bool> streaming_{false};
+    std::atomic<bool> playing_{false};
+    std::function<void(bool)> playing_callback_;
     bool tasks_started_ = false;
 
     void StartTasks();
@@ -53,6 +65,7 @@ private:
     bool StreamOnce(const Station& station, uint32_t generation);
     bool ShouldKeepStreaming(uint32_t generation);
     std::shared_ptr<Session> CurrentSession();
+    void SetPlaying(bool playing);
 
     static std::expected<Station, std::string> Search(const std::string& query);
 };

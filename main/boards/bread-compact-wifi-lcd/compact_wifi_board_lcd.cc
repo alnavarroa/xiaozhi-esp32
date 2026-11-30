@@ -14,6 +14,7 @@
 #include "ultron_weather.h"
 #include "ultron_radio.h"
 
+#include <atomic>
 #include <cstring>
 
 #include <esp_log.h>
@@ -74,8 +75,20 @@ public:
     using SpiLcdDisplay::SpiLcdDisplay;
 
     void SetStatus(const char* status) override {
+        // Leaving standby (wake word / button): make sure the radio stream is closed first so
+        // its network memory is free before the conversation channel opens.
+        bool standby = status != nullptr && std::strcmp(status, Lang::Strings::STANDBY) == 0;
+        if (!standby && ultron::RadioPlayer::GetInstance().IsOn()) {
+            ultron::RadioPlayer::GetInstance().WaitStopped(1500);
+        }
         SpiLcdDisplay::SetStatus(status);
         speaking_ = status != nullptr && std::strcmp(status, Lang::Strings::SPEAKING) == 0;
+        ApplyAnimationState();
+    }
+
+    // Freeze the eyes while music plays too: GIF decoding starves the audio.
+    void SetRadioPlaying(bool playing) {
+        radio_playing_ = playing;
         ApplyAnimationState();
     }
 
@@ -94,6 +107,7 @@ public:
 
 private:
     bool speaking_ = false;
+    std::atomic<bool> radio_playing_{false};
     ultron::WeatherPanel weather_panel_;
 
     void ApplyAnimationState() {
@@ -101,7 +115,7 @@ private:
         if (!gif_controller_) {
             return;
         }
-        if (speaking_) {
+        if (speaking_ || radio_playing_) {
             gif_controller_->Pause();
         } else if (!gif_controller_->IsPlaying()) {
             gif_controller_->Resume();
@@ -240,6 +254,12 @@ private:
                 }
                 return ultron::WeatherSummary(*info);
             });
+
+        ultron::RadioPlayer::GetInstance().SetPlayingCallback([this](bool playing) {
+            if (display_ != nullptr) {
+                display_->SetRadioPlaying(playing);
+            }
+        });
 
         mcp.AddTool("self.radio.play",
             "Play an internet radio station on Ultron's speaker. Use it when the user asks for the radio "
