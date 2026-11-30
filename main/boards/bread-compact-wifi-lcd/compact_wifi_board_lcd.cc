@@ -267,7 +267,8 @@ private:
             "headlines or what is happening today. topic: leave empty for the main headlines, or a "
             "subject/place such as 'deportes', 'Melipilla', 'tecnologia', 'economia', 'Colo-Colo'. "
             "Summarize the headlines briefly in your own words and personality; do not read sources "
-            "unless asked.",
+            "unless asked. If the user wants more detail about one story, search it with "
+            "self.tavily.web_search (if available) using the headline as the query, then explain it.",
             PropertyList({Property("topic", kPropertyTypeString, std::string("")),
                           Property("count", kPropertyTypeInteger, 5, 1, 10)}),
             [](const PropertyList& properties) -> ToolResult {
