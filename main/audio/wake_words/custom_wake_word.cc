@@ -70,8 +70,10 @@ void CustomWakeWord::ParseWakenetModelConfig() {
                     cJSON* command_name = cJSON_GetObjectItem(command, "command");
                     cJSON* text = cJSON_GetObjectItem(command, "text");
                     cJSON* action = cJSON_GetObjectItem(command, "action");
+                    cJSON* phonemes = cJSON_GetObjectItem(command, "phonemes");
                     if (cJSON_IsString(command_name) && cJSON_IsString(text) && cJSON_IsString(action)) {
-                        commands_.push_back({command_name->valuestring, text->valuestring, action->valuestring});
+                        commands_.push_back({command_name->valuestring, text->valuestring, action->valuestring,
+                                             cJSON_IsString(phonemes) ? phonemes->valuestring : ""});
                         ESP_LOGI(TAG, "Command: %s, Text: %s, Action: %s", command_name->valuestring, text->valuestring, action->valuestring);
                     }
                 }
@@ -92,7 +94,7 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
         owns_models_ = models_ != nullptr;
 #ifdef CONFIG_CUSTOM_WAKE_WORD
         threshold_ = CONFIG_CUSTOM_WAKE_WORD_THRESHOLD / 100.0f;
-        commands_.push_back({CONFIG_CUSTOM_WAKE_WORD, CONFIG_CUSTOM_WAKE_WORD_DISPLAY, "wake"});
+        commands_.push_back({CONFIG_CUSTOM_WAKE_WORD, CONFIG_CUSTOM_WAKE_WORD_DISPLAY, "wake", ""});
 #endif
     } else {
         models_ = models_list;
@@ -122,7 +124,13 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
     esp_mn_commands_clear();
     for (int i = 0; i < commands_.size(); i++) {
-        esp_mn_commands_add(i + 1, commands_[i].command.c_str());
+        // English MultiNet models (mn6_en/mn7_en) need phonemes; adding a plain
+        // string leaves the phoneme field empty and crashes the FST build.
+        if (!commands_[i].phonemes.empty()) {
+            esp_mn_commands_phoneme_add(i + 1, commands_[i].command.c_str(), commands_[i].phonemes.c_str());
+        } else {
+            esp_mn_commands_add(i + 1, commands_[i].command.c_str());
+        }
     }
     esp_mn_commands_update();
     

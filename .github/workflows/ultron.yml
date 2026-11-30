@@ -1,0 +1,35 @@
+name: Build Ultron
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ultron
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Ultron firmware
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python scripts/build.py bread-compact-wifi-lcd --name ultron --language es-ES
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: ultron-firmware
+          path: |
+            build/merged-binary.bin
+            build/xiaozhi.bin
+            build/generated_assets.bin
+          if-no-files-found: warn

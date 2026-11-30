@@ -42,6 +42,7 @@ private:
         std::string command;
         std::string text;
         std::string action;
+        std::string phonemes;
     };
 
     // multinet 相关成员变量

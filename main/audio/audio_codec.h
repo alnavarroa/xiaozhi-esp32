@@ -35,6 +35,8 @@ public:
     virtual void EnableOutput(bool enable);
 
     virtual void OutputData(std::vector<int16_t>& data);
+    static void SetRobotVoice(bool enabled, float frequency_hz = 45.0f, float mix = 0.8f);
+    static bool IsRobotVoiceEnabled();
     virtual bool InputData(std::vector<int16_t>& data);
     virtual void Start();
 

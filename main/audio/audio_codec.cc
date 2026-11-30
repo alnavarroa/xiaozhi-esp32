@@ -1,4 +1,5 @@
 #include "audio_codec.h"
+#include <cmath>
 #include "board.h"
 #include "settings.h"
 
@@ -14,7 +15,35 @@ AudioCodec::AudioCodec() {
 AudioCodec::~AudioCodec() {
 }
 
+// Ultron robot voice: ring modulator applied right before the samples reach I2S.
+static volatile bool s_robot_voice = false;
+static volatile float s_robot_freq = 45.0f;
+static volatile float s_robot_mix = 0.8f;
+
+void AudioCodec::SetRobotVoice(bool enabled, float frequency_hz, float mix) {
+    s_robot_freq = frequency_hz;
+    s_robot_mix = mix;
+    s_robot_voice = enabled;
+}
+
+bool AudioCodec::IsRobotVoiceEnabled() {
+    return s_robot_voice;
+}
+
 void AudioCodec::OutputData(std::vector<int16_t>& data) {
+    if (s_robot_voice && output_sample_rate_ > 0) {
+        static float phase = 0.0f;
+        const float mix = s_robot_mix;
+        const float step = 2.0f * 3.14159265f * s_robot_freq / output_sample_rate_;
+        for (auto& sample : data) {
+            float carrier = sinf(phase);
+            sample = (int16_t)(sample * ((1.0f - mix) + mix * carrier));
+            phase += step;
+            if (phase > 6.2831853f) {
+                phase -= 6.2831853f;
+            }
+        }
+    }
     Write(data.data(), data.size());
 }
 

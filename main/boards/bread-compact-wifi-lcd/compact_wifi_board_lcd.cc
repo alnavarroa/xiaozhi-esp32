@@ -8,6 +8,10 @@
 #include "mcp_server.h"
 #include "lamp_controller.h"
 #include "led/single_led.h"
+#include "settings.h"
+#include "assets/lang_config.h"
+
+#include <cstring>
 
 #include <esp_log.h>
 #include <driver/i2c_master.h>
@@ -58,6 +62,41 @@ static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
 #endif
  
 #define TAG "CompactWifiBoardLCD"
+
+// ===== Ultron: display that freezes the eye animation while speaking =====
+// Decoding GIF frames while audio is playing starves the audio task and the
+// voice gets cut ("water drop" glitches). Pause the GIF during speech.
+class UltronDisplay : public SpiLcdDisplay {
+public:
+    using SpiLcdDisplay::SpiLcdDisplay;
+
+    void SetStatus(const char* status) override {
+        SpiLcdDisplay::SetStatus(status);
+        speaking_ = status != nullptr && std::strcmp(status, Lang::Strings::SPEAKING) == 0;
+        ApplyAnimationState();
+    }
+
+    bool SetEmotion(const char* emotion) override {
+        bool ok = SpiLcdDisplay::SetEmotion(emotion);
+        ApplyAnimationState();
+        return ok;
+    }
+
+private:
+    bool speaking_ = false;
+
+    void ApplyAnimationState() {
+        DisplayLockGuard lock(this);
+        if (!gif_controller_) {
+            return;
+        }
+        if (speaking_) {
+            gif_controller_->Pause();
+        } else if (!gif_controller_->IsPlaying()) {
+            gif_controller_->Resume();
+        }
+    }
+};
 
 class CompactWifiBoardLCD : public WifiBoard {
 private:
@@ -118,7 +157,7 @@ private:
 #ifdef  LCD_TYPE_GC9A01_SERIAL
         panel_config.vendor_config = &gc9107_vendor_config;
 #endif
-        display_ = new SpiLcdDisplay(panel_io, panel,
+        display_ = new UltronDisplay(panel_io, panel,
                                     DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
@@ -136,6 +175,37 @@ private:
     // 物联网初始化，添加对 AI 可见设备
     void InitializeTools() {
         static LampController lamp(LAMP_GPIO);
+
+        // Ultron: robot voice (persisted) and on-demand expressions
+        Settings settings("ultron");
+        AudioCodec::SetRobotVoice(settings.GetBool("robot_voice", false));
+
+        auto& mcp = McpServer::GetInstance();
+        mcp.AddTool("self.voice.set_robot",
+            "Turn Ultron's robotic voice effect on or off (persists across reboots).",
+            PropertyList({Property("enabled", kPropertyTypeBoolean)}),
+            [](const PropertyList& properties) -> ToolResult {
+                bool enabled = properties["enabled"].value<bool>();
+                AudioCodec::SetRobotVoice(enabled);
+                Settings settings("ultron", true);
+                settings.SetBool("robot_voice", enabled);
+                return true;
+            });
+
+        mcp.AddTool("self.screen.set_expression",
+            "Show a facial expression on Ultron's screen. Call it several times in one answer "
+            "to show different expressions (e.g. when asked to show all expressions). "
+            "Valid values: neutral, happy, laughing, funny, sad, angry, crying, loving, embarrassed, "
+            "surprised, shocked, thinking, winking, cool, relaxed, delicious, kissy, confident, "
+            "sleepy, silly, confused.",
+            PropertyList({Property("expression", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ToolResult {
+                auto expression = properties["expression"].value<std::string>();
+                if (display_ == nullptr || !display_->SetEmotion(expression.c_str())) {
+                    return std::unexpected("unknown expression: " + expression);
+                }
+                return true;
+            });
     }
 
 public:
