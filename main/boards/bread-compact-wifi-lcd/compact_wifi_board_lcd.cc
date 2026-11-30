@@ -13,6 +13,7 @@
 #include "display/lvgl_display/lvgl_theme.h"
 #include "ultron_weather.h"
 #include "ultron_radio.h"
+#include "ultron_news.h"
 
 #include <atomic>
 #include <cstring>
@@ -260,6 +261,23 @@ private:
                 display_->SetRadioPlaying(playing);
             }
         });
+
+        mcp.AddTool("self.news.get",
+            "Get today's news headlines (Chile, Spanish). Use it whenever the user asks for news, "
+            "headlines or what is happening today. topic: leave empty for the main headlines, or a "
+            "subject/place such as 'deportes', 'Melipilla', 'tecnologia', 'economia', 'Colo-Colo'. "
+            "Summarize the headlines briefly in your own words and personality; do not read sources "
+            "unless asked.",
+            PropertyList({Property("topic", kPropertyTypeString, std::string("")),
+                          Property("count", kPropertyTypeInteger, 5, 1, 10)}),
+            [](const PropertyList& properties) -> ToolResult {
+                auto news = ultron::FetchNews(properties["topic"].value<std::string>(),
+                                              properties["count"].value<int>());
+                if (!news) {
+                    return std::unexpected(news.error());
+                }
+                return *news;
+            });
 
         mcp.AddTool("self.radio.play",
             "Play an internet radio station on Ultron's speaker. Use it when the user asks for the radio "
