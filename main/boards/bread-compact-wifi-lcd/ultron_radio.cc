@@ -275,7 +275,7 @@ void RadioPlayer::StartTasks() {
     auto reader = StartPsramTask([](void* arg) { static_cast<RadioPlayer*>(arg)->ReaderTask(); }, "radio_net",
                                  this, 4, kReaderStackSize, 1);
     auto decoder = StartPsramTask([](void* arg) { static_cast<RadioPlayer*>(arg)->DecoderTask(); },
-                                  "radio_dec", this, 4, kDecoderStackSize, 1);
+                                  "radio_dec", this, 5, kDecoderStackSize, 1);
     tasks_started_ = reader != nullptr && decoder != nullptr;
     if (!tasks_started_) {
         ESP_LOGE(TAG, "Failed to start radio tasks");
@@ -480,7 +480,7 @@ bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation) {
 void RadioPlayer::DecoderTask() {
     auto& audio_service = Application::GetInstance().GetAudioService();
     const int out_rate = Board::GetInstance().GetAudioCodec()->output_sample_rate();
-    const size_t push_samples = out_rate / 5;  // 200 ms per playback task (queue holds 2)
+    const size_t push_samples = out_rate * 2 / 5;  // 400 ms per playback task (queue holds 2)
 
     std::vector<uint8_t> in(kReadChunk);
     uint32_t out_capacity = 16 * 1024;
@@ -514,7 +514,9 @@ void RadioPlayer::DecoderTask() {
         esp_aac_dec_cfg_t aac_cfg = {};
         cfg.dec_type = session->aac ? ESP_AUDIO_SIMPLE_DEC_TYPE_AAC : ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;
         if (session->aac) {
-            aac_cfg.aac_plus_enable = true;
+            // HE-AAC (SBR) doubles the decode cost; plain AAC-LC output is plenty for this
+            // speaker and keeps the decoder ahead of real time.
+            aac_cfg.aac_plus_enable = false;
             cfg.dec_cfg = &aac_cfg;
             cfg.cfg_size = sizeof(aac_cfg);
         }
@@ -536,6 +538,10 @@ void RadioPlayer::DecoderTask() {
         pending.reserve(push_samples * 2);
         int errors = 0;
         size_t leftover = 0;
+        int underruns = 0;
+        uint64_t decoded_frames = 0;
+        TickType_t stats_at = xTaskGetTickCount();
+        TickType_t started_at = stats_at;
 
         while (!session->stop) {
             size_t n = xStreamBufferReceive(session->buffer, in.data() + leftover, in.size() - leftover,
@@ -544,6 +550,8 @@ void RadioPlayer::DecoderTask() {
                 if (session->eof && buffered() == 0) {
                     break;
                 }
+                underruns++;
+                ESP_LOGW(TAG, "Underrun #%d (network too slow), rebuffering", underruns);
                 wait_for(session->prebuffer / 2);  // underrun: let the buffer refill
                 continue;
             }
@@ -581,6 +589,14 @@ void RadioPlayer::DecoderTask() {
                     esp_audio_simple_dec_get_info(decoder, &info);
                     int channels = info.channel > 0 ? info.channel : 1;
                     size_t frames = frame.decoded_size / sizeof(int16_t) / channels;
+                    decoded_frames += frames;
+                    if (xTaskGetTickCount() - stats_at > pdMS_TO_TICKS(10000) && info.sample_rate > 0) {
+                        stats_at = xTaskGetTickCount();
+                        float wall = (stats_at - started_at) * portTICK_PERIOD_MS / 1000.0f;
+                        float audio = static_cast<float>(decoded_frames) / info.sample_rate;
+                        ESP_LOGI(TAG, "Stats: buffer=%u KB, audio %.1fs / wall %.1fs, underruns=%d",
+                                 (unsigned)(buffered() / 1024), audio, wall, underruns);
+                    }
                     const int16_t* pcm = reinterpret_cast<const int16_t*>(out_buf);
                     mono.resize(frames);
                     for (size_t i = 0; i < frames; i++) {
@@ -602,7 +618,7 @@ void RadioPlayer::DecoderTask() {
                             rc.dest_rate = out_rate;
                             rc.channel = 1;
                             rc.bits_per_sample = ESP_AUDIO_BIT16;
-                            rc.complexity = 2;
+                            rc.complexity = 1;
                             rc.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
                             esp_ae_rate_cvt_open(&rc, &resampler);
                         }
