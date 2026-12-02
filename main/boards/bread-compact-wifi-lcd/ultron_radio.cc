@@ -46,7 +46,7 @@ size_t PrebufferBytes(int bitrate_kbps) {
 constexpr size_t kReadChunk = 4096;
 constexpr size_t kMaxSearchResponse = 64 * 1024;
 constexpr int kReaderStackSize = 16 * 1024;  // HTTPS/TLS handshakes need a deep stack
-constexpr int kDecoderStackSize = 12 * 1024;
+constexpr int kDecoderStackSize = 24 * 1024;  // AAC decoder uses a lot of stack
 
 const char* kSearchHosts[] = {"de1.api.radio-browser.info", "fi1.api.radio-browser.info"};
 
