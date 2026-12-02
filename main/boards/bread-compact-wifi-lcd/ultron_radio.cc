@@ -5,6 +5,8 @@
 #include "board.h"
 #include "settings.h"
 
+#include <http.h>
+
 #include <cJSON.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -27,8 +29,20 @@ namespace ultron {
 namespace {
 
 constexpr size_t kStreamBufferSize = 128 * 1024;   // compressed audio buffer (PSRAM)
-constexpr size_t kPrebufferBytes = 48 * 1024;      // ~3 s at 128 kbps before starting
-constexpr size_t kRebufferBytes = 16 * 1024;       // after an underrun
+constexpr int kPrebufferSeconds = 3;               // audio buffered before starting
+constexpr size_t kMinPrebuffer = 8 * 1024;
+constexpr size_t kMaxPrebuffer = 64 * 1024;
+constexpr size_t kMaxCandidates = 5;
+constexpr int kMaxRedirects = 4;
+// Some SHOUTcast servers answer "ICY 200 OK" to non-browser clients, which the HTTP
+// client rejects; a browser-like agent gets a normal "HTTP/1.x 200" response.
+constexpr char kStreamUserAgent[] = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+
+size_t PrebufferBytes(int bitrate_kbps) {
+    int kbps = bitrate_kbps > 0 ? bitrate_kbps : 128;
+    size_t bytes = static_cast<size_t>(kbps) * 1000 / 8 * kPrebufferSeconds;
+    return bytes < kMinPrebuffer ? kMinPrebuffer : (bytes > kMaxPrebuffer ? kMaxPrebuffer : bytes);
+}
 constexpr size_t kReadChunk = 4096;
 constexpr size_t kMaxSearchResponse = 64 * 1024;
 constexpr int kReaderStackSize = 16 * 1024;  // HTTPS/TLS handshakes need a deep stack
@@ -86,6 +100,7 @@ struct RadioPlayer::Session {
     StaticStreamBuffer_t buffer_struct;
     uint8_t* storage = nullptr;
     bool aac = false;
+    size_t prebuffer = 48 * 1024;
     std::atomic<bool> stop{false};  // discard everything now (user talking / station change)
     std::atomic<bool> eof{false};   // no more data will arrive; play what is buffered
 
@@ -108,7 +123,8 @@ struct RadioPlayer::Session {
 
 // ---------------------------------------------------------------- search
 
-std::expected<RadioPlayer::Station, std::string> RadioPlayer::Search(const std::string& query) {
+std::expected<std::vector<RadioPlayer::Station>, std::string> RadioPlayer::Search(const std::string& query) {
+    std::vector<Station> found;
     auto network = Board::GetInstance().GetNetwork();
     if (network == nullptr) {
         return std::unexpected("Network unavailable");
@@ -147,7 +163,7 @@ std::expected<RadioPlayer::Station, std::string> RadioPlayer::Search(const std::
                 continue;
             }
             // Prefer MP3 (cheapest to decode), then AAC. Skip HLS playlists.
-            for (int pass = 0; pass < 2; pass++) {
+            for (int pass = 0; pass < 2 && found.size() < kMaxCandidates; pass++) {
                 cJSON* item = nullptr;
                 cJSON_ArrayForEach(item, root.get()) {
                     cJSON* name = cJSON_GetObjectItem(item, "name");
@@ -171,31 +187,50 @@ std::expected<RadioPlayer::Station, std::string> RadioPlayer::Search(const std::
                     if ((pass == 0 && !is_mp3) || (pass == 1 && !is_aac)) {
                         continue;
                     }
+                    bool duplicate = false;
+                    for (auto& f : found) {
+                        duplicate = duplicate || f.url == url_str;
+                    }
+                    if (duplicate) {
+                        continue;
+                    }
+                    cJSON* bitrate = cJSON_GetObjectItem(item, "bitrate");
                     Station station;
                     station.name = cJSON_IsString(name) ? name->valuestring : query;
                     station.url = url_str;
                     station.aac = is_aac;
-                    ESP_LOGI(TAG, "Found %s (%s): %s", station.name.c_str(), codec_str.c_str(),
-                             station.url.c_str());
-                    return station;
+                    station.bitrate_kbps = cJSON_IsNumber(bitrate) ? bitrate->valueint : 0;
+                    ESP_LOGI(TAG, "Candidate %s (%s %d kbps): %s", station.name.c_str(), codec_str.c_str(),
+                             station.bitrate_kbps, station.url.c_str());
+                    found.push_back(std::move(station));
+                    if (found.size() >= kMaxCandidates) {
+                        break;
+                    }
                 }
             }
-            break;  // host answered; nothing usable for this country filter
+            break;  // host answered; go to the next country filter only if nothing was found
+        }
+        if (!found.empty()) {
+            return found;
         }
     }
-    return std::unexpected("No playable station found for: " + query);
+    return std::unexpected("No playable (MP3/AAC, non-HLS) station found for: " + query);
 }
 
 // ---------------------------------------------------------------- control
 
 std::expected<std::string, std::string> RadioPlayer::Play(const std::string& query) {
-    auto station = Search(query);
-    if (!station) {
-        return std::unexpected(station.error());
+    auto stations = Search(query);
+    if (!stations) {
+        return std::unexpected(stations.error());
     }
+    std::string name;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        station_ = *station;
+        candidates_ = std::move(*stations);
+        candidate_index_ = 0;
+        station_ = candidates_.front();
+        name = station_.name;
         if (!tasks_started_) {
             StartTasks();
         }
@@ -203,7 +238,18 @@ std::expected<std::string, std::string> RadioPlayer::Play(const std::string& que
     station_generation_++;
     close_chat_pending_ = true;
     want_play_ = true;
-    return station->name;
+    return name;
+}
+
+bool RadioPlayer::NextCandidate() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (candidate_index_ + 1 >= candidates_.size()) {
+        return false;
+    }
+    candidate_index_++;
+    station_ = candidates_[candidate_index_];
+    ESP_LOGW(TAG, "Trying next stream for this station: %s", station_.url.c_str());
+    return true;
 }
 
 void RadioPlayer::Stop() {
@@ -304,8 +350,13 @@ void RadioPlayer::ReaderTask() {
         bool ok = StreamOnce(station, generation);
         streaming_ = false;
         if (!ok) {
+            bool played_a_while = xTaskGetTickCount() - started > pdMS_TO_TICKS(30000);
+            // A stream that never worked: move on to the next search result right away.
+            if (!played_a_while && NextCandidate()) {
+                continue;
+            }
             // A stream that played for a while and dropped is not a hard failure.
-            failures = (xTaskGetTickCount() - started > pdMS_TO_TICKS(30000)) ? 1 : failures + 1;
+            failures = played_a_while ? 1 : failures + 1;
             if (failures >= 3) {
                 ESP_LOGE(TAG, "Giving up on %s", station.name.c_str());
                 Stop();
@@ -325,24 +376,63 @@ bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation) {
     session->aac = station.aac;
 
     auto network = Board::GetInstance().GetNetwork();
-    auto http = network ? network->CreateHttp(5) : nullptr;
-    if (!http) {
+    if (network == nullptr) {
         return false;
     }
-    http->SetTimeout(10000);
-    http->SetHeader("User-Agent", "Ultron/1.0 (xiaozhi-esp32)");
-    http->SetHeader("Icy-MetaData", "0");
-    if (auto opened = http->Open("GET", station.url); !opened) {
-        ESP_LOGE(TAG, "Could not open %s: %s", station.url.c_str(), opened.error().ToString().c_str());
-        return false;
+    std::unique_ptr<Http> http;
+    std::string url = station.url;
+    for (int hop = 0;; hop++) {
+        http = network->CreateHttp(5);
+        if (!http) {
+            return false;
+        }
+        http->SetTimeout(10000);
+        http->SetHeader("User-Agent", kStreamUserAgent);
+        http->SetHeader("Accept", "*/*");
+        if (auto opened = http->Open("GET", url); !opened) {
+            ESP_LOGE(TAG, "Could not open %s: %s", url.c_str(), opened.error().ToString().c_str());
+            return false;
+        }
+        auto status = http->GetStatusCode();
+        int code = status ? *status : -1;
+        if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) && hop < kMaxRedirects) {
+            std::string location = http->GetResponseHeader("Location");
+            http->Close();
+            if (location.empty()) {
+                ESP_LOGE(TAG, "Redirect without Location");
+                return false;
+            }
+            if (location.rfind("http", 0) != 0) {
+                // Relative redirect: keep scheme and host of the current URL.
+                auto host_end = url.find('/', url.find("://") + 3);
+                location = url.substr(0, host_end) + (location[0] == '/' ? "" : "/") + location;
+            }
+            ESP_LOGI(TAG, "Redirect %d -> %s", code, location.c_str());
+            url = location;
+            continue;
+        }
+        if (code != 200) {
+            ESP_LOGE(TAG, "Stream %s returned HTTP %d", url.c_str(), code);
+            http->Close();
+            return false;
+        }
+        std::string type = http->GetResponseHeader("Content-Type");
+        if (type.find("mpegurl") != std::string::npos || type.find("scpls") != std::string::npos ||
+            type.find("text/html") != std::string::npos) {
+            ESP_LOGE(TAG, "Unsupported stream type: %s", type.c_str());
+            http->Close();
+            return false;
+        }
+        if (type.find("aac") != std::string::npos || type.find("mp4") != std::string::npos) {
+            session->aac = true;
+        } else if (type.find("mpeg") != std::string::npos || type.find("mp3") != std::string::npos) {
+            session->aac = false;
+        }
+        ESP_LOGI(TAG, "Streaming %s (%s, %s) internal free=%u", station.name.c_str(), type.c_str(), url.c_str(),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        break;
     }
-    auto status = http->GetStatusCode();
-    if (!status || *status != 200) {
-        ESP_LOGE(TAG, "Stream returned HTTP %d", status ? *status : -1);
-        http->Close();
-        return false;
-    }
-    ESP_LOGI(TAG, "Streaming %s", station.name.c_str());
+    session->prebuffer = PrebufferBytes(station.bitrate_kbps);
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -369,6 +459,8 @@ bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation) {
         session->stop = true;  // user is talking, radio stopped or station changed
     }
     http->Close();
+    ESP_LOGI(TAG, "Stream closed (%s) internal free=%u", session->stop ? "stopped" : "ended",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -412,7 +504,7 @@ void RadioPlayer::DecoderTask() {
                 vTaskDelay(pdMS_TO_TICKS(50));
             }
         };
-        wait_for(kPrebufferBytes);
+        wait_for(session->prebuffer);
         if (session->stop) {
             session.reset();
             continue;
@@ -452,7 +544,7 @@ void RadioPlayer::DecoderTask() {
                 if (session->eof && buffered() == 0) {
                     break;
                 }
-                wait_for(kRebufferBytes);  // underrun: let the buffer refill
+                wait_for(session->prebuffer / 2);  // underrun: let the buffer refill
                 continue;
             }
             esp_audio_simple_dec_raw_t raw = {};

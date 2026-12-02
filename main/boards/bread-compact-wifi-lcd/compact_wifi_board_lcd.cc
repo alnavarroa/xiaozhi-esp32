@@ -76,12 +76,8 @@ public:
     using SpiLcdDisplay::SpiLcdDisplay;
 
     void SetStatus(const char* status) override {
-        // Leaving standby (wake word / button): make sure the radio stream is closed first so
-        // its network memory is free before the conversation channel opens.
-        bool standby = status != nullptr && std::strcmp(status, Lang::Strings::STANDBY) == 0;
-        if (!standby && ultron::RadioPlayer::GetInstance().IsOn()) {
-            ultron::RadioPlayer::GetInstance().WaitStopped(1500);
-        }
+        // The radio stops by itself when the device leaves idle; never block here (this runs
+        // on the main event loop).
         SpiLcdDisplay::SetStatus(status);
         speaking_ = status != nullptr && std::strcmp(status, Lang::Strings::SPEAKING) == 0;
         ApplyAnimationState();

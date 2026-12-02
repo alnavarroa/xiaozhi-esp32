@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -46,10 +47,13 @@ private:
         std::string name;
         std::string url;
         bool aac = false;
+        int bitrate_kbps = 0;  // 0 = unknown
     };
 
     std::mutex mutex_;
-    Station station_;
+    Station station_;                 // currently selected candidate
+    std::vector<Station> candidates_; // search results, tried in order if one fails
+    size_t candidate_index_ = 0;
     std::shared_ptr<Session> session_;
     std::atomic<bool> want_play_{false};
     std::atomic<uint32_t> station_generation_{0};
@@ -67,7 +71,8 @@ private:
     std::shared_ptr<Session> CurrentSession();
     void SetPlaying(bool playing);
 
-    static std::expected<Station, std::string> Search(const std::string& query);
+    static std::expected<std::vector<Station>, std::string> Search(const std::string& query);
+    bool NextCandidate();
 };
 
 }  // namespace ultron
