@@ -3,7 +3,6 @@
 #include "application.h"
 #include "audio_codec.h"
 #include "board.h"
-#include "settings.h"
 
 #include <http.h>
 
@@ -75,9 +74,17 @@ bool IsIdle() {
     return Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
 }
 
-void RestoreRobotVoice() {
-    Settings settings("ultron");
-    AudioCodec::SetRobotVoice(settings.GetBool("robot_voice", false));
+// Radio tasks run on PSRAM stacks, so they must never touch flash (NVS, partitions):
+// the cache is disabled during flash access and a PSRAM stack would crash the chip.
+// Power-save changes are therefore scheduled on the main task.
+void SetWifiPerformance(bool performance) {
+    Application::GetInstance().Schedule([performance]() {
+        if (!performance && Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+            return;  // a conversation already manages power save
+        }
+        Board::GetInstance().SetPowerSaveLevel(performance ? PowerSaveLevel::PERFORMANCE
+                                                           : PowerSaveLevel::LOW_POWER);
+    });
 }
 
 TaskHandle_t StartPsramTask(TaskFunction_t fn, const char* name, void* arg, UBaseType_t priority,
@@ -433,6 +440,9 @@ bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation) {
         break;
     }
     session->prebuffer = PrebufferBytes(station.bitrate_kbps);
+    // Idle mode puts WiFi in deep power save, which cuts throughput below the stream's
+    // bitrate (constant underruns). Keep the radio awake while streaming.
+    SetWifiPerformance(true);
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -459,6 +469,7 @@ bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation) {
         session->stop = true;  // user is talking, radio stopped or station changed
     }
     http->Close();
+    SetWifiPerformance(false);
     ESP_LOGI(TAG, "Stream closed (%s) internal free=%u", session->stop ? "stopped" : "ended",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
@@ -529,6 +540,7 @@ void RadioPlayer::DecoderTask() {
             continue;
         }
 
+        const bool robot_voice = AudioCodec::IsRobotVoiceEnabled();
         AudioCodec::SetRobotVoice(false);  // keep the music clean
         SetPlaying(true);
         esp_ae_rate_cvt_handle_t resampler = nullptr;
@@ -661,7 +673,7 @@ void RadioPlayer::DecoderTask() {
             esp_ae_rate_cvt_close(resampler);
         }
         SetPlaying(false);
-        RestoreRobotVoice();
+        AudioCodec::SetRobotVoice(robot_voice);
         session.reset();
     }
 }
