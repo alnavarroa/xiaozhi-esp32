@@ -14,6 +14,7 @@
 #include "ultron_weather.h"
 #include "ultron_radio.h"
 #include "ultron_news.h"
+#include "ultron_wiki.h"
 
 #include <atomic>
 #include <cstring>
@@ -274,6 +275,21 @@ private:
                     return std::unexpected(news.error());
                 }
                 return *news;
+            });
+
+        mcp.AddTool("self.wikipedia.search",
+            "Look up facts on Spanish Wikipedia: people, places, history, science, definitions, "
+            "how things work. Use it whenever the user asks a factual question you are not sure "
+            "about. Pass a short search query (key words, not a whole sentence). For current events, "
+            "prices, schedules or results use self.tavily.web_search if available, or self.news.get. "
+            "Answer briefly in your own words.",
+            PropertyList({Property("query", kPropertyTypeString)}),
+            [](const PropertyList& properties) -> ToolResult {
+                auto result = ultron::SearchWikipedia(properties["query"].value<std::string>());
+                if (!result) {
+                    return std::unexpected(result.error());
+                }
+                return *result;
             });
 
         mcp.AddTool("self.radio.play",
