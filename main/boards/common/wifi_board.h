@@ -5,6 +5,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <esp_timer.h>
+#include <wifi_config_group.h>
+
+#include <vector>
 
 class WifiBoard : public Board {
 protected:
@@ -13,6 +16,12 @@ protected:
     NetworkEventCallback network_event_callback_ = nullptr;
 
     virtual std::string GetBoardJson() override;
+
+    /**
+     * Boards may append their own groups to the WiFi portal's advanced settings
+     * (shown at http://192.168.4.1 in config mode).
+     */
+    virtual void AddPortalSettings(std::vector<wifi_config::Group>& groups) {}
 
     /**
      * Handle network event (called from WiFi manager callbacks)

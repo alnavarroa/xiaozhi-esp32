@@ -15,6 +15,7 @@
 #include "ultron_radio.h"
 #include "ultron_news.h"
 #include "ultron_wiki.h"
+#include "ultron_telegram.h"
 
 #include <atomic>
 #include <cstring>
@@ -297,6 +298,38 @@ private:
                 return *result;
             });
 
+        // Telegram messages (token entered in the WiFi settings portal)
+        ultron::TelegramBot::GetInstance().Start();
+
+        mcp.AddTool("self.telegram.send_message",
+            "Send a Telegram message to one of the user's contacts (family). Use it when the user asks "
+            "to send, tell or write something to someone. `to` is the contact's first name, or 'todos' "
+            "for everyone. Write the text as the user wants it delivered (you may fix spelling). "
+            "If the contact is unknown, call self.telegram.list_contacts and ask the user.",
+            PropertyList({Property("to", kPropertyTypeString), Property("text", kPropertyTypeString)}),
+            [](const PropertyList& properties) -> ToolResult {
+                auto result = ultron::TelegramBot::GetInstance().Send(properties["to"].value<std::string>(),
+                                                                       properties["text"].value<std::string>());
+                if (!result) {
+                    return std::unexpected(result.error());
+                }
+                return *result;
+            });
+
+        mcp.AddTool("self.telegram.list_contacts",
+            "List the Telegram contacts Ultron can send messages to.",
+            PropertyList(),
+            [](const PropertyList& properties) -> ToolResult {
+                return ultron::TelegramBot::GetInstance().ListContacts();
+            });
+
+        mcp.AddTool("self.telegram.read_messages",
+            "Read the latest Telegram messages received from the user's contacts.",
+            PropertyList(),
+            [](const PropertyList& properties) -> ToolResult {
+                return ultron::TelegramBot::GetInstance().ReadMessages();
+            });
+
         mcp.AddTool("self.radio.play",
             "Play an internet radio station on Ultron's speaker. Use it when the user asks for the radio "
             "or a specific station (e.g. Cooperativa, Bio Bio, ADN, Futuro, Rock & Pop, Pudahuel, "
@@ -328,6 +361,46 @@ private:
                 auto name = ultron::RadioPlayer::GetInstance().CurrentStation();
                 return name.empty() ? std::string("La radio esta apagada") : "Sonando: " + name;
             });
+    }
+
+protected:
+    void AddPortalSettings(std::vector<wifi_config::Group>& groups) override {
+        static constexpr wifi_config::Translation kTelegramTranslations[] = {
+            {"es-ES", "title", "Telegram"},
+            {"es-ES", "token.label", "Token del bot de Telegram"},
+            {"es-ES", "token.help", "Pega el token que te dio @BotFather. Borra el campo para desactivar."},
+            {"es-ES", "token.invalid", "El token no es valido. Debe verse como 123456789:ABC..."},
+        };
+        static constexpr char kPlaceholder[] = "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2";
+        groups.push_back({
+            .id = "telegram",
+            .title = "Telegram",
+            .help = "Ultron sends and reads Telegram messages through your bot.",
+            .fields = {{.id = "token",
+                        .label = "Telegram bot token",
+                        .help = "Paste the token from @BotFather. Clear the field to disable.",
+                        .max_length = ultron::TelegramBot::kTokenMaxLength,
+                        .clearable = true}},
+            .translations = kTelegramTranslations,
+            .load = [] {
+                return wifi_config::Values{
+                    {"token", std::string(ultron::TelegramBot::HasToken() ? kPlaceholder : "")}};
+            },
+            .save = [](const wifi_config::Values& values) -> wifi_config::SaveResult {
+                auto it = values.find("token");
+                if (it == values.end()) {
+                    return {};
+                }
+                const auto& token = std::get<std::string>(it->second);
+                if (token == kPlaceholder) {
+                    return {};
+                }
+                if (!ultron::TelegramBot::GetInstance().SaveToken(token)) {
+                    return {"token", "Invalid token. It looks like 123456789:ABC...", "token.invalid"};
+                }
+                return {};
+            },
+        });
     }
 
 public:
