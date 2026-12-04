@@ -193,6 +193,11 @@ private:
             }
             app.ToggleChatState();
         });
+        // Ultron: hold BOOT (~2 s) at any time to open the WiFi/settings portal
+        // (WiFi network, Tavily key...). Easier than catching the short startup window.
+        boot_button_.OnLongPress([this]() {
+            EnterWifiConfigMode();
+        });
     }
 
     // 物联网初始化，添加对 AI 可见设备
