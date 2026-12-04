@@ -35,7 +35,33 @@ constexpr size_t kMaxCandidates = 5;
 constexpr int kMaxRedirects = 4;
 // Some SHOUTcast servers answer "ICY 200 OK" to non-browser clients, which the HTTP
 // client rejects; a browser-like agent gets a normal "HTTP/1.x 200" response.
-constexpr char kStreamUserAgent[] = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+constexpr char kBrowserUserAgent[] = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+// Media-player agent: what most Icecast/SHOUTcast/Triton servers expect from a radio.
+constexpr char kPlayerUserAgent[] = "VLC/3.0.20 LibVLC/3.0.20";
+constexpr int kVariantsPerStream = 3;
+
+// Triton (streamtheworld) node URLs rotate and drop unknown clients; their official
+// redirect service hands out a fresh node for the same mount.
+std::string TritonRedirect(const std::string& url) {
+    if (url.find("streamtheworld.com") == std::string::npos ||
+        url.find("playerservices.streamtheworld.com") != std::string::npos) {
+        return "";
+    }
+    auto scheme_end = url.find("://");
+    auto path_start = scheme_end == std::string::npos ? std::string::npos : url.find('/', scheme_end + 3);
+    if (path_start == std::string::npos) {
+        return "";
+    }
+    std::string mount = url.substr(path_start + 1);
+    auto query = mount.find('?');
+    if (query != std::string::npos) {
+        mount.resize(query);
+    }
+    if (mount.empty() || mount.find('/') != std::string::npos) {
+        return "";
+    }
+    return "https://playerservices.streamtheworld.com/api/livestream-redirect/" + mount;
+}
 
 size_t PrebufferBytes(int bitrate_kbps) {
     int kbps = bitrate_kbps > 0 ? bitrate_kbps : 128;
@@ -313,6 +339,7 @@ void RadioPlayer::ReaderTask() {
     bool saw_speaking = false;
     TickType_t requested_at = 0;
     int failures = 0;
+    int variant = 0;
 
     while (true) {
         if (!want_play_) {
@@ -325,6 +352,7 @@ void RadioPlayer::ReaderTask() {
             saw_speaking = false;
             requested_at = xTaskGetTickCount();
             failures = 0;
+            variant = 0;
         }
 
         auto& app = Application::GetInstance();
@@ -354,13 +382,20 @@ void RadioPlayer::ReaderTask() {
         }
         TickType_t started = xTaskGetTickCount();
         streaming_ = true;
-        bool ok = StreamOnce(station, generation);
+        bool ok = StreamOnce(station, generation, variant);
         streaming_ = false;
         if (!ok) {
             bool played_a_while = xTaskGetTickCount() - started > pdMS_TO_TICKS(30000);
-            // A stream that never worked: move on to the next search result right away.
-            if (!played_a_while && NextCandidate()) {
-                continue;
+            if (!played_a_while) {
+                // Never really worked: try another way to open this stream, then the next
+                // search result.
+                if (++variant < kVariantsPerStream) {
+                    continue;
+                }
+                variant = 0;
+                if (NextCandidate()) {
+                    continue;
+                }
             }
             // A stream that played for a while and dropped is not a hard failure.
             failures = played_a_while ? 1 : failures + 1;
@@ -374,7 +409,7 @@ void RadioPlayer::ReaderTask() {
     }
 }
 
-bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation) {
+bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation, int variant) {
     auto session = std::make_shared<Session>();
     if (!session->Init()) {
         ESP_LOGE(TAG, "Not enough PSRAM for the stream buffer");
@@ -388,13 +423,23 @@ bool RadioPlayer::StreamOnce(const Station& station, uint32_t generation) {
     }
     std::unique_ptr<Http> http;
     std::string url = station.url;
+    // variant 0: media-player agent (via Triton's redirect service when applicable)
+    // variant 1: browser agent, variant 2: media-player agent on the original URL
+    const char* user_agent = variant == 1 ? kBrowserUserAgent : kPlayerUserAgent;
+    if (variant == 0) {
+        std::string triton = TritonRedirect(url);
+        if (!triton.empty()) {
+            url = triton;
+        }
+    }
+    ESP_LOGI(TAG, "Opening %s (attempt %d)", url.c_str(), variant + 1);
     for (int hop = 0;; hop++) {
         http = network->CreateHttp(5);
         if (!http) {
             return false;
         }
         http->SetTimeout(10000);
-        http->SetHeader("User-Agent", kStreamUserAgent);
+        http->SetHeader("User-Agent", user_agent);
         http->SetHeader("Accept", "*/*");
         if (auto opened = http->Open("GET", url); !opened) {
             ESP_LOGE(TAG, "Could not open %s: %s", url.c_str(), opened.error().ToString().c_str());

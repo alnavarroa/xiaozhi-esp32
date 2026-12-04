@@ -66,7 +66,7 @@ private:
     void StartTasks();
     void ReaderTask();
     void DecoderTask();
-    bool StreamOnce(const Station& station, uint32_t generation);
+    bool StreamOnce(const Station& station, uint32_t generation, int variant);
     bool ShouldKeepStreaming(uint32_t generation);
     std::shared_ptr<Session> CurrentSession();
     void SetPlaying(bool playing);
